@@ -65,6 +65,7 @@ import { onAuthStateChanged, signInWithPopup, GoogleAuthProvider, signOut } from
 import { collection, doc, setDoc, deleteDoc, onSnapshot, query, where, getDocs } from 'firebase/firestore';
 import { trackUserActivity, isAdminEmail, isAdminComputer, markCurrentDeviceAsAdmin, clearAdminDevice, purgeCurrentDeviceVisitorSession, initGlobalButtonTracking, trackButtonClick } from './utils/activityTracker';
 import { notifyDeviceCheckSubmitted, notifyWhatsAppClicked } from './utils/telegram';
+import { validateTransactionHash } from './utils/txValidation';
 
 const parseFeedbackTextInApp = (feedbackHtml: string, hideEcidAndIos: boolean = false) => {
   if (!feedbackHtml) return [];
@@ -216,6 +217,7 @@ export default function App() {
   // Modals visibility states
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [paymentTxId, setPaymentTxId] = useState('');
+  const [paymentTxError, setPaymentTxError] = useState<string | null>(null);
   const [paymentVerificationStage, setPaymentVerificationStage] = useState<'idle' | 'uploading' | 'blockchain' | 'confirming' | 'submitted'>('idle');
 
   // Interactive instructions modal
@@ -1344,16 +1346,23 @@ export default function App() {
 
   // 4. Customer: Make Payment Modal Submission
   const handleVerifyPayment = () => {
-    if (!paymentTxId) {
-      alert('Please enter your BEP20 Transaction Hash (TxID) to initiate blockchain verification.');
+    const validation = validateTransactionHash(paymentTxId, adminWallet);
+    if (!validation.valid) {
+      setPaymentTxError(
+        validation.error ||
+          'Invalid Transaction Hash ID. Submitting incorrect information, such as a wallet address instead of a transaction hash, may result in account restrictions. Please enter the correct transaction hash ID.'
+      );
       return;
     }
+
+    const cleanTxId = validation.normalized;
+    setPaymentTxError(null);
 
     trackUserActivity({
       email: currentUser?.email || '',
       action: 'Clicked: Submit Payment Verification (TxID)',
       page: 'Payment Modal',
-      details: `Order: ${currentOrder?.id || 'N/A'} | TxID: ${paymentTxId.trim()}`,
+      details: `Order: ${currentOrder?.id || 'N/A'} | TxID: ${cleanTxId}`,
     });
 
     setPaymentVerificationStage('uploading');
@@ -1373,7 +1382,7 @@ export default function App() {
                   const updated: DeviceOrder = {
                     ...o,
                     status: 'verifying_payment',
-                    transactionId: paymentTxId,
+                    transactionId: cleanTxId,
                     paymentStatus: 'pending',
                   };
                   setCurrentOrder(updated);
@@ -1387,7 +1396,7 @@ export default function App() {
             );
 
             // Log details
-            addLog('Payment Hash Submitted', `TxID: ${paymentTxId} submitted for Order: ${currentOrder?.id}`, userEmail, 'warning');
+            addLog('Payment Hash Submitted', `TxID: ${cleanTxId} submitted for Order: ${currentOrder?.id}`, userEmail, 'warning');
 
             // Send notification to Admin (and to customer that it was submitted)
             triggerNotification(
@@ -1400,6 +1409,7 @@ export default function App() {
             // Close modal & reset TxId input
             setIsPaymentModalOpen(false);
             setPaymentTxId('');
+            setPaymentTxError(null);
             setPaymentVerificationStage('idle');
           }, 1200);
         }, 1200);
@@ -2444,7 +2454,10 @@ export default function App() {
 
                                       <div className="flex gap-3">
                                         <button
-                                          onClick={() => setIsPaymentModalOpen(true)}
+                                          onClick={() => {
+                                            setPaymentTxError(null);
+                                            setIsPaymentModalOpen(true);
+                                          }}
                                           className="flex-1 bg-[#1E4DFF] hover:bg-blue-600 text-white font-extrabold text-xs px-5 py-3 rounded-xl transition-all cursor-pointer shadow shadow-blue-500/10 flex items-center justify-center gap-1.5"
                                         >
                                           <ShieldCheck className="w-4 h-4" /> Verify Payment
@@ -2960,7 +2973,10 @@ export default function App() {
               </div>
               {paymentVerificationStage === 'idle' && (
                 <button
-                  onClick={() => setIsPaymentModalOpen(false)}
+                  onClick={() => {
+                    setPaymentTxError(null);
+                    setIsPaymentModalOpen(false);
+                  }}
                   className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition cursor-pointer"
                 >
                   <X className="w-4 h-4" />
@@ -3014,9 +3030,25 @@ export default function App() {
                       required
                       placeholder="Enter 64-char transaction hash..."
                       value={paymentTxId}
-                      onChange={(e) => setPaymentTxId(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-xl font-mono text-slate-800 focus:outline-none focus:border-[#1E4DFF]"
+                      onChange={(e) => {
+                        setPaymentTxId(e.target.value);
+                        if (paymentTxError) setPaymentTxError(null);
+                      }}
+                      className={`w-full px-3 py-2 border rounded-xl font-mono text-slate-800 focus:outline-none ${
+                        paymentTxError
+                          ? 'border-red-400 bg-red-50/40 focus:border-red-500'
+                          : 'border-slate-200 focus:border-[#1E4DFF]'
+                      }`}
                     />
+                    {paymentTxError && (
+                      <div
+                        role="alert"
+                        className="bg-red-50 border border-red-200 rounded-xl p-3 flex items-start gap-2 text-[11px] text-red-700 leading-relaxed font-medium animate-in fade-in duration-150"
+                      >
+                        <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                        <span>{paymentTxError}</span>
+                      </div>
+                    )}
                     <span className="text-[10px] text-slate-400 leading-normal block">
                       Paste the transaction hash of your BEP20 USDT deposit transfer below. We verify every ledger entry.
                     </span>

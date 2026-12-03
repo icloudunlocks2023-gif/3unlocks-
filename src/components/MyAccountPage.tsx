@@ -24,6 +24,7 @@ import { DeviceOrder } from '../types';
 import { db } from '../firebase';
 import { collection, doc, setDoc, query, where, onSnapshot } from 'firebase/firestore';
 import { trackUserActivity, isAdminEmail } from '../utils/activityTracker';
+import { validateTransactionHash } from '../utils/txValidation';
 
 interface MyAccountPageProps {
   orders: DeviceOrder[];
@@ -53,6 +54,7 @@ export default function MyAccountPage({
   const [isDepositModalOpen, setIsDepositModalOpen] = useState(false);
   const [isWithdrawModalOpen, setIsWithdrawModalOpen] = useState(false);
   const [txIdInput, setTxIdInput] = useState('');
+  const [depositTxError, setDepositTxError] = useState<string | null>(null);
   const [isSubmittingDeposit, setIsSubmittingDeposit] = useState(false);
   const [copiedAddress, setCopiedAddress] = useState(false);
   const [showCopyToast, setShowCopyToast] = useState(false);
@@ -186,8 +188,18 @@ export default function MyAccountPage({
 
   const handleSubmitDeposit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!txIdInput.trim() || !profileData?.id) return;
+    if (!profileData?.id) return;
 
+    const validation = validateTransactionHash(txIdInput, adminWallet);
+    if (!validation.valid) {
+      setDepositTxError(
+        validation.error ||
+          'Invalid Transaction Hash ID. Submitting incorrect information, such as a wallet address instead of a transaction hash, may result in account restrictions. Please enter the correct transaction hash ID.'
+      );
+      return;
+    }
+
+    setDepositTxError(null);
     setIsSubmittingDeposit(true);
     try {
       const depositId = 'dep_' + Math.random().toString(36).substring(2, 15);
@@ -197,7 +209,7 @@ export default function MyAccountPage({
         id: depositId,
         userId: profileData.id,
         email: profileData.email || userEmail,
-        transactionId: txIdInput.trim(),
+        transactionId: validation.normalized,
         status: 'pending' as const,
         createdAt: new Date().toISOString()
       };
@@ -315,7 +327,10 @@ export default function MyAccountPage({
 
             <div className="grid grid-cols-2 gap-4 pt-2">
               <button
-                onClick={() => setIsDepositModalOpen(true)}
+                onClick={() => {
+                  setDepositTxError(null);
+                  setIsDepositModalOpen(true);
+                }}
                 className="w-full bg-[#1E4DFF] hover:bg-blue-600 text-white font-bold text-xs py-3 rounded-xl transition cursor-pointer flex items-center justify-center gap-1.5 shadow-md shadow-blue-500/20"
               >
                 Deposit
@@ -509,7 +524,10 @@ export default function MyAccountPage({
               </div>
               <button
                 disabled={isSubmittingDeposit}
-                onClick={() => setIsDepositModalOpen(false)}
+                onClick={() => {
+                  setDepositTxError(null);
+                  setIsDepositModalOpen(false);
+                }}
                 className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -551,9 +569,25 @@ export default function MyAccountPage({
                   required
                   placeholder="Enter 64-character transaction hash..."
                   value={txIdInput}
-                  onChange={(e) => setTxIdInput(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-100 text-xs px-4 py-3 rounded-xl text-slate-800 focus:outline-none focus:ring-1 focus:ring-[#1E4DFF]"
+                  onChange={(e) => {
+                    setTxIdInput(e.target.value);
+                    if (depositTxError) setDepositTxError(null);
+                  }}
+                  className={`w-full bg-slate-50 border text-xs px-4 py-3 rounded-xl text-slate-800 focus:outline-none focus:ring-1 ${
+                    depositTxError
+                      ? 'border-red-400 focus:ring-red-500 bg-red-50/40'
+                      : 'border-slate-100 focus:ring-[#1E4DFF]'
+                  }`}
                 />
+                {depositTxError && (
+                  <div
+                    role="alert"
+                    className="bg-red-50 border border-red-200 rounded-xl p-3 flex items-start gap-2 text-[11px] text-red-700 leading-relaxed font-medium animate-in fade-in duration-150"
+                  >
+                    <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                    <span>{depositTxError}</span>
+                  </div>
+                )}
               </div>
 
               <button

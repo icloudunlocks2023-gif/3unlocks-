@@ -48,6 +48,90 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
     return false;
   };
 
+  // Parse any stored timestamp (ISO with/without Z, Firestore Timestamp, or epoch) into a UTC-accurate Date
+  const parseActivityTimestamp = (raw: unknown): Date | null => {
+    if (raw === null || raw === undefined || raw === '') return null;
+    try {
+      // 1. Firestore Timestamp instance (.toDate())
+      if (typeof raw === 'object' && raw !== null) {
+        const obj = raw as { toDate?: () => Date; seconds?: number; _seconds?: number; nanoseconds?: number };
+        if (typeof obj.toDate === 'function') {
+          const d = obj.toDate();
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+        const secs = typeof obj.seconds === 'number' ? obj.seconds : obj._seconds;
+        if (typeof secs === 'number') {
+          const ns = typeof obj.nanoseconds === 'number' ? obj.nanoseconds : 0;
+          const d = new Date(secs * 1000 + Math.floor(ns / 1e6));
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+      }
+
+      // 2. Numeric epoch (ms or seconds)
+      if (typeof raw === 'number') {
+        const ms = raw < 1e12 ? raw * 1000 : raw;
+        const d = new Date(ms);
+        return Number.isNaN(d.getTime()) ? null : d;
+      }
+
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+
+        // Pure numeric string
+        if (/^\d+(\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed);
+          const ms = num < 1e12 ? num * 1000 : num;
+          const d = new Date(ms);
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+
+        // ISO/SQL datetime string without an explicit timezone suffix -> interpret as UTC
+        const isoLikeNoTz = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?$/;
+        if (isoLikeNoTz.test(trimmed)) {
+          const d = new Date(trimmed.replace(' ', 'T') + 'Z');
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+
+        // Standard ISO string with Z or +/-HH:MM offset, or RFC date string
+        const d = new Date(trimmed);
+        if (!Number.isNaN(d.getTime())) {
+          return d;
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  // Resolve the authoritative UTC Date for an activity/session, preferring Firestore serverTimestamp when present
+  // and normalizing skewed future client timestamps (>30m ahead of admin clock) to their past occurrence.
+  const getEffectiveTimestampDate = (
+    rawTimestamp: unknown,
+    serverTimestampVal?: unknown,
+    referenceNowMs: number = Date.now()
+  ): Date | null => {
+    const serverDate = parseActivityTimestamp(serverTimestampVal);
+    if (serverDate) return serverDate;
+
+    const parsed = parseActivityTimestamp(rawTimestamp);
+    if (!parsed) return null;
+
+    let ms = parsed.getTime();
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const FUTURE_SKEW_THRESHOLD_MS = 30 * 60 * 1000;
+
+    if (ms - referenceNowMs > FUTURE_SKEW_THRESHOLD_MS) {
+      while (ms > referenceNowMs) {
+        ms -= DAY_MS;
+      }
+      return new Date(ms);
+    }
+
+    return parsed;
+  };
+
   // 1. Real-time Firestore subscription to user_sessions
   useEffect(() => {
     const unsub = onSnapshot(collection(db, 'user_sessions'), (snapshot) => {
@@ -57,7 +141,7 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
         list.push(data);
       });
       // Sort sessions by lastActive desc
-      list.sort((a, b) => new Date(b.lastActive || 0).getTime() - new Date(a.lastActive || 0).getTime());
+      list.sort((a, b) => (parseActivityTimestamp(b.lastActive)?.getTime() || 0) - (parseActivityTimestamp(a.lastActive)?.getTime() || 0));
       setSessions(list);
       setLoading(false);
     }, (err) => {
@@ -76,7 +160,7 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
         list.push({ id: docSnap.id, ...docSnap.data() } as UserActivity);
       });
       // Sort activities by timestamp desc (latest activity on top!)
-      list.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+      list.sort((a, b) => (parseActivityTimestamp(b.timestamp)?.getTime() || 0) - (parseActivityTimestamp(a.timestamp)?.getTime() || 0));
       setActivities(list);
     }, (err) => {
       console.warn("User activities subscription error:", err);
@@ -111,21 +195,25 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
 
   // Helper: Determine if user was active within the last 5 minutes (300,000 ms)
   // An online user will ONLY be removed from the Active Sessions Now section when they take more than 5 minutes without clicking any button or taking an action.
-  const isUserActiveLast5Mins = (lastActiveIso?: string): boolean => {
-    if (!lastActiveIso) return false;
-    const activeTime = new Date(lastActiveIso).getTime();
-    if (isNaN(activeTime)) return false;
+  const isUserActiveLast5Mins = (session: UserSession): boolean => {
+    const parsed = parseActivityTimestamp(session.lastActiveServer ?? session.lastActive);
+    if (!parsed) return false;
+    const activeTime = parsed.getTime();
     const diffMs = now - activeTime;
-    return diffMs >= 0 && diffMs <= 5 * 60 * 1000; // Strictly 5 minutes (300,000 ms)
+    return diffMs >= -60 * 1000 && diffMs <= 5 * 60 * 1000;
   };
 
   // Filter active sessions strictly to non-admin users active in the last 5 minutes
   // and DEDUPLICATE so that the same user NEVER appears more than once.
   const activeSessions = useMemo(() => {
-    const active = sessions.filter((s) => !isExcludedAdmin(s.email, s.userId) && isUserActiveLast5Mins(s.lastActive));
+    const active = sessions.filter((s) => !isExcludedAdmin(s.email, s.userId) && isUserActiveLast5Mins(s));
 
     // Sort by lastActive descending so the most recent interaction is prioritized
-    active.sort((a, b) => new Date(b.lastActive || 0).getTime() - new Date(a.lastActive || 0).getTime());
+    active.sort(
+      (a, b) =>
+        (parseActivityTimestamp(b.lastActiveServer ?? b.lastActive)?.getTime() || 0) -
+        (parseActivityTimestamp(a.lastActiveServer ?? a.lastActive)?.getTime() || 0)
+    );
 
     const seenUsers = new Set<string>();
     const uniqueSessions: UserSession[] = [];
@@ -176,7 +264,7 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
 
     // 3. Purge sessions where more than 5 minutes have passed without interaction
     sessions.forEach(async (s) => {
-      if (!isUserActiveLast5Mins(s.lastActive) && s.uid) {
+      if (!isUserActiveLast5Mins(s) && s.uid) {
         try {
           await deleteDoc(doc(db, 'user_sessions', s.uid));
         } catch (err) {
@@ -198,7 +286,7 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
     Object.values(emailGroups).forEach((group) => {
       if (group.length > 1) {
         // Sort newest first
-        group.sort((a, b) => new Date(b.lastActive || 0).getTime() - new Date(a.lastActive || 0).getTime());
+        group.sort((a, b) => (parseActivityTimestamp(b.lastActive)?.getTime() || 0) - (parseActivityTimestamp(a.lastActive)?.getTime() || 0));
         // Keep the newest session (index 0); purge older duplicate documents (index 1+)
         const staleDuplicates = group.slice(1);
         staleDuplicates.forEach(async (dup) => {
@@ -217,7 +305,11 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
   // Filter & sort activities (strictly non-admin, latest on top)
   const filteredActivities = useMemo(() => {
     const nonAdminActivities = activities.filter((act) => !isExcludedAdmin(act.email, act.userId));
-    const sorted = [...nonAdminActivities].sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+    const sorted = [...nonAdminActivities].sort((a, b) => {
+      const aTime = getEffectiveTimestampDate(a.timestamp, a.serverCreatedAt, now)?.getTime() || 0;
+      const bTime = getEffectiveTimestampDate(b.timestamp, b.serverCreatedAt, now)?.getTime() || 0;
+      return bTime - aTime;
+    });
     if (!searchQuery.trim()) return sorted;
     const q = searchQuery.toLowerCase();
     return sorted.filter((act) => 
@@ -228,58 +320,76 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
       (act.ipAddress && act.ipAddress.includes(q)) ||
       (act.country && act.country.toLowerCase().includes(q))
     );
-  }, [activities, searchQuery]);
+  }, [activities, searchQuery, now]);
+
+  // Resolve the admin's local device timezone so all dates/times match Admin Device Time
+  const adminTimeZone = useMemo(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch {
+      return undefined;
+    }
+  }, []);
+
+  const formatInAdminTimezone = (date: Date) => {
+    let timeStr = '';
+    if (timeMode === '12h') {
+      timeStr = date.toLocaleTimeString([], {
+        timeZone: adminTimeZone,
+        hour: 'numeric',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true,
+      });
+    } else if (timeMode === '24h') {
+      timeStr = date.toLocaleTimeString([], {
+        timeZone: adminTimeZone,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      });
+    } else {
+      // Auto: uses the admin device's system preference, locale, and timezone
+      timeStr = date.toLocaleTimeString([], {
+        timeZone: adminTimeZone,
+        hour: 'numeric',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    }
+
+    const dateStr = date.toLocaleDateString([], {
+      timeZone: adminTimeZone,
+      month: 'short',
+      day: 'numeric',
+    });
+
+    return { timeStr, dateStr };
+  };
 
   // Live clock string for admin device time indicator
   const currentAdminDeviceTime = useMemo(() => {
-    const d = new Date(now);
-    let timeStr = '';
-    if (timeMode === '12h') {
-      timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
-    } else if (timeMode === '24h') {
-      const hours = String(d.getHours()).padStart(2, '0');
-      const minutes = String(d.getMinutes()).padStart(2, '0');
-      const seconds = String(d.getSeconds()).padStart(2, '0');
-      timeStr = `${hours}:${minutes}:${seconds}`;
-    } else {
-      // Auto: uses the admin device's system preference and locale
-      timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-    }
-    const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const { timeStr, dateStr } = formatInAdminTimezone(new Date(now));
     return `${timeStr} (${dateStr})`;
-  }, [now, timeMode]);
+  }, [now, timeMode, adminTimeZone]);
 
-  // Format feed time to match admin device clock & locale exactly
-  const formatFeedTime = (isoString?: string) => {
-    if (!isoString) {
+  // Format feed time to match admin device clock, timezone & locale exactly (including historical records)
+  const formatFeedTime = (rawTimestamp?: unknown, serverTimestampVal?: unknown) => {
+    if (
+      (rawTimestamp === null || rawTimestamp === undefined || rawTimestamp === '') &&
+      !serverTimestampVal
+    ) {
       return { time: '-', date: '', relative: '', full: '-' };
     }
     try {
-      let date = new Date(isoString);
-      if (isNaN(date.getTime())) {
-        if (!isoString.endsWith('Z') && isoString.includes('T')) {
-          date = new Date(isoString + 'Z');
-        }
-      }
-      if (isNaN(date.getTime())) {
-        return { time: isoString, date: '', relative: '', full: isoString };
+      const date = getEffectiveTimestampDate(rawTimestamp, serverTimestampVal, now);
+      if (!date) {
+        const fallback = typeof rawTimestamp === 'string' ? rawTimestamp : '-';
+        return { time: fallback, date: '', relative: '', full: fallback };
       }
 
-      // Time string formatted in admin's local timezone
-      let timeStr = '';
-      if (timeMode === '12h') {
-        timeStr = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
-      } else if (timeMode === '24h') {
-        const hours = String(date.getHours()).padStart(2, '0');
-        const minutes = String(date.getMinutes()).padStart(2, '0');
-        const seconds = String(date.getSeconds()).padStart(2, '0');
-        timeStr = `${hours}:${minutes}:${seconds}`;
-      } else {
-        // Auto / device: precisely matches admin device locale and 12h/24h setting
-        timeStr = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-      }
-
-      const dateStr = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+      const { timeStr, dateStr } = formatInAdminTimezone(date);
 
       // Relative elapsed time against current admin device clock
       const diffSec = Math.max(0, Math.floor((now - date.getTime()) / 1000));
@@ -296,8 +406,9 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
         relative: relativeStr,
         full: `${timeStr} (${dateStr})`
       };
-    } catch (e) {
-      return { time: isoString, date: '', relative: '', full: isoString };
+    } catch {
+      const fallback = typeof rawTimestamp === 'string' ? rawTimestamp : '-';
+      return { time: fallback, date: '', relative: '', full: fallback };
     }
   };
 
@@ -464,10 +575,12 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
                 <div className="pt-2 border-t border-slate-100">
                   <div className="flex items-center justify-between text-[9px] font-extrabold uppercase font-mono tracking-wider text-slate-400 mb-0.5">
                     <span>LAST INTERACTION</span>
-                    {session.lastActive && (
+                    {(session.lastActiveServer || session.lastActive) && (
                       <span className="text-[#1E4DFF] font-semibold lowercase">
                         {(() => {
-                          const diffSec = Math.max(0, Math.floor((now - new Date(session.lastActive).getTime()) / 1000));
+                          const parsed = parseActivityTimestamp(session.lastActiveServer ?? session.lastActive);
+                          if (!parsed) return 'just now';
+                          const diffSec = Math.max(0, Math.floor((now - parsed.getTime()) / 1000));
                           if (diffSec < 10) return 'just now';
                           if (diffSec < 60) return `${diffSec}s ago`;
                           return `${Math.floor(diffSec / 60)}m ago`;
@@ -606,7 +719,7 @@ export default function AdminUserActivityMonitor({ userEmail, onBack }: AdminUse
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs font-medium text-slate-700">
                 {filteredActivities.slice(0, 200).map((act) => {
-                  const formattedTime = formatFeedTime(act.timestamp);
+                  const formattedTime = formatFeedTime(act.timestamp, act.serverCreatedAt);
                   const rawPath = act.page || '/client-portal';
                   const displayPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
 

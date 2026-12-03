@@ -16,7 +16,8 @@ async function startServer() {
 
   // 1. Health check API
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.json({ status: 'ok', timestamp: new Date().toISOString(), epochMs: Date.now() });
   });
 
   // 2. Server-side Telegram Send Proxy (completely bypasses browser CORS & ad blockers)

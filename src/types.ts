@@ -116,6 +116,7 @@ export interface UserSession {
   ipAddress: string;
   deviceBrowser: string;
   lastActive: string; // ISO timestamp string
+  lastActiveServer?: unknown; // Firestore serverTimestamp
   currentPage: string;
   isOnline?: boolean;
   lastAction?: string;
@@ -130,6 +131,7 @@ export interface UserActivity {
   action: string;
   page: string;
   timestamp: string; // ISO timestamp string
+  serverCreatedAt?: unknown; // Firestore serverTimestamp
   ipAddress: string;
   country: string;
   details?: string;

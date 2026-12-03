@@ -1,4 +1,4 @@
-import { doc, setDoc, collection, addDoc, deleteDoc, getDocs, query, where } from 'firebase/firestore';
+import { doc, setDoc, collection, addDoc, deleteDoc, getDocs, query, where, serverTimestamp } from 'firebase/firestore';
 import { auth, db, cleanFirestoreData } from '../firebase';
 import { UserActivity, UserSession } from '../types';
 import { notifyWhatsAppClicked } from './telegram';
@@ -26,6 +26,65 @@ export const getOrGenerateUserId = (uid: string, existingUserId?: string): strin
 // Cached IP & Country for browser session performance
 let cachedIp: string | null = null;
 let cachedCountry: string | null = null;
+
+// Authoritative server clock offset (serverEpochMs - localDateNow)
+let serverClockOffsetMs = 0;
+let lastServerSyncAt = 0;
+let serverSyncInFlight: Promise<void> | null = null;
+
+export const syncServerClock = async (force = false): Promise<void> => {
+  if (typeof window === 'undefined') return;
+  const nowLocal = Date.now();
+  // Re-sync at most once every 5 minutes unless forced
+  if (!force && lastServerSyncAt > 0 && nowLocal - lastServerSyncAt < 5 * 60 * 1000) {
+    return;
+  }
+  if (serverSyncInFlight) {
+    return serverSyncInFlight;
+  }
+
+  serverSyncInFlight = (async () => {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1500);
+      const t0 = Date.now();
+      const res = await fetch(`/api/health?t=${t0}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      const t1 = Date.now();
+      if (!res.ok) return;
+
+      const data = await res.json().catch(() => null);
+      if (!data) return;
+
+      const serverMs =
+        typeof data.epochMs === 'number'
+          ? data.epochMs
+          : data.timestamp
+            ? Date.parse(data.timestamp)
+            : NaN;
+
+      if (!Number.isNaN(serverMs)) {
+        const halfRtt = Math.max(0, (t1 - t0) / 2);
+        serverClockOffsetMs = serverMs + halfRtt - t1;
+        lastServerSyncAt = t1;
+      }
+    } catch {
+      // Fallback silently to local clock if offline
+    } finally {
+      serverSyncInFlight = null;
+    }
+  })();
+
+  return serverSyncInFlight;
+};
+
+export const getSynchronizedUtcIsoString = (): string => {
+  return new Date(Date.now() + serverClockOffsetMs).toISOString();
+};
 
 export const getClientIpAndCountry = async (): Promise<{ ip: string; country: string }> => {
   if (cachedIp && cachedCountry) {
@@ -468,10 +527,13 @@ export const trackUserActivity = async (input: TrackActivityInput) => {
   lastTrackedTime = now;
 
   try {
-    const { ip, country } = await getClientIpAndCountry();
+    const [{ ip, country }] = await Promise.all([
+      getClientIpAndCountry(),
+      syncServerClock(),
+    ]);
     const finalCountry = input.country || country || 'United States';
     const deviceBrowser = getDeviceBrowser();
-    const timestamp = new Date().toISOString();
+    const timestamp = getSynchronizedUtcIsoString();
     const finalUid = input.uid || sessionUser.uid;
     const displayUserId = getOrGenerateUserId(finalUid, input.userId || sessionUser.userId);
     const finalEmail = (input.email || sessionUser.email || authEmail || '').toLowerCase().trim();
@@ -494,7 +556,10 @@ export const trackUserActivity = async (input: TrackActivityInput) => {
       lastAction: input.action,
     };
 
-    await setDoc(sessionRef, cleanFirestoreData(sessionData), { merge: true });
+    await setDoc(sessionRef, {
+      ...cleanFirestoreData(sessionData),
+      lastActiveServer: serverTimestamp(),
+    }, { merge: true });
 
     // If this session is identified by email/auth, clean up previous anonymous guest doc
     if (typeof window !== 'undefined') {
@@ -523,7 +588,10 @@ export const trackUserActivity = async (input: TrackActivityInput) => {
       details: input.details,
     };
 
-    await addDoc(activitiesRef, cleanFirestoreData(activityData));
+    await addDoc(activitiesRef, {
+      ...cleanFirestoreData(activityData),
+      serverCreatedAt: serverTimestamp(),
+    });
   } catch (error) {
     console.warn('Activity logging notice:', error);
   }
@@ -549,6 +617,7 @@ let isGlobalTrackingInitialized = false;
 export const initGlobalButtonTracking = (getActivePage?: () => string) => {
   if (typeof window === 'undefined' || isGlobalTrackingInitialized) return;
   isGlobalTrackingInitialized = true;
+  syncServerClock();
 
   window.addEventListener('click', (event: MouseEvent) => {
     try {
